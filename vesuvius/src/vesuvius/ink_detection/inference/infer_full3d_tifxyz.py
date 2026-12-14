@@ -32,6 +32,7 @@ from vesuvius.ink_detection.data.geometry import (
 from vesuvius.ink_detection.data.normalization import normalize_image
 from vesuvius.ink_detection.inference.inference_runtime import (
     DEVICE_CHOICES,
+    cuda_inference_autocast,
     TargetModel,
     flip_spatial,
     iter_mirror_axes,
@@ -134,7 +135,10 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--tta", action="store_true")
     parser.add_argument("--tta-batch-size", type=int, default=None)
     parser.add_argument(
-        "--amp-dtype", choices=("auto", "default", "fp16", "bf16"), default="auto"
+        "--amp-dtype", choices=("auto", "default", "fp16", "bf16", "fp32"),
+        default="auto",
+        help="On CUDA fp32 disables autocast, default uses the device AMP "
+        "default and auto follows the checkpoint, including disabled AMP.",
     )
     parser.add_argument("--compile-mode", default="reduce-overhead")
     parser.add_argument("--no-compile", dest="compile_model", action="store_false")
@@ -960,9 +964,7 @@ def run_native_inference(
         chunk_shape_zyx=plan.chunk_shape_zyx,
     )
     autocast = (
-        torch.autocast(
-            device_type="cuda", enabled=True, dtype=bundle.amp_dtype
-        )
+        cuda_inference_autocast(bundle.amp_dtype)
         if bundle.device.type == "cuda"
         else nullcontext()
     )

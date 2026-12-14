@@ -140,6 +140,8 @@ def resolve_amp_dtype(
     """Resolve a CLI AMP request, with auto delegated to checkpoint config."""
 
     normalized = str(requested).strip().lower()
+    if normalized == "fp32":
+        return torch.float32
     if normalized == "default":
         return None
     if normalized == "fp16":
@@ -147,8 +149,23 @@ def resolve_amp_dtype(
     if normalized == "bf16":
         return torch.bfloat16
     if normalized == "auto":
+        # None means the CUDA autocast default. Explicitly disabled AMP
+        # needs a distinct value to avoid accidentally requesting float16.
+        if isinstance(checkpoint, Mapping):
+            cfg = checkpoint.get("config")
+            if isinstance(cfg, Mapping) and cfg.get("mixed_precision") is not None:
+                saved = str(cfg["mixed_precision"]).strip().lower()
+                if saved in {"no", "none", "false", "off", "disabled", "fp32", "float32"}:
+                    return torch.float32
         return checkpoint_amp_dtype(checkpoint, source)
     raise ValueError(f"Unsupported --amp-dtype value {requested!r}")
+
+
+def cuda_inference_autocast(dtype: torch.dtype | None):
+    """Distinguish the CUDA default from explicitly disabled autocast."""
+    if dtype is torch.float32:
+        return torch.autocast("cuda", enabled=False)
+    return torch.autocast("cuda", dtype=dtype)
 
 
 class _CompiledWithEagerFallback(nn.Module):

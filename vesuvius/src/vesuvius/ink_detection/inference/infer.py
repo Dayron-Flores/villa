@@ -35,6 +35,7 @@ from vesuvius.ink_detection.models.checkpoint import (
 from vesuvius.ink_detection.config import InkConfig, NormalizationConfig
 from vesuvius.ink_detection.inference.inference_runtime import (
     DEVICE_CHOICES,
+    cuda_inference_autocast,
     TargetModel,
     flip_spatial,
     iter_mirror_axes,
@@ -86,9 +87,13 @@ class ConfiguredModel:
     amp_dtype: torch.dtype | None
 
 
-def flat_preprocessing_from_config(config: NormalizationConfig) -> str:
+def flat_preprocessing_from_config(
+    config: NormalizationConfig, *, allow_raw: bool = False
+) -> str:
     """Map training normalization settings to flat-inference preprocessing."""
 
+    if config.mode == "none" and allow_raw:
+        return "raw_float32"
     if config.mode == "robust_mad":
         percentiles = (config.percentile_lower, config.percentile_upper)
         if percentiles != (1.0, 99.0):
@@ -117,6 +122,8 @@ def normalize_flat_patch(
 ) -> np.ndarray:
     """Normalize one reader-processed ZYX patch by the legacy flat contract."""
 
+    if preprocessing == "raw_float32":
+        return np.ascontiguousarray(patch_ZYX, dtype=np.float32)
     if preprocessing == "tifxyz_robust":
         return normalize_image(patch_ZYX, NormalizationConfig(mode="robust_mad"))
     if preprocessing == "divide_255":
@@ -597,12 +604,12 @@ class FlatPatchReader:
         y1, x1 = y0 + out_h, x0 + out_w
         source_y0, source_x0 = max(0, y0), max(0, x0)
         source_y1, source_x1 = min(self.height, y1), min(self.width, x1)
-        dtype = np.float32 if self.preprocessing == "tifxyz_robust" else np.uint8
+        dtype = np.float32 if self.preprocessing in {"tifxyz_robust", "raw_float32"} else np.uint8
         output = np.zeros((out_h, out_w, self.output_depth), dtype=dtype)
         if source_y1 <= source_y0 or source_x1 <= source_x0:
             return output
         block = self._read_raw(source_y0, source_y1, source_x0, source_x1)
-        if self.preprocessing == "tifxyz_robust":
+        if self.preprocessing in {"tifxyz_robust", "raw_float32"}:
             block = np.asarray(block, dtype=np.float32)
         elif self.preprocessing == "divide_255":
             block = np.asarray(block)
@@ -943,7 +950,7 @@ def run_block_inference(
 
     mask_f32 = None if mask is None else mask.astype(np.float32, copy=False)
     autocast = (
-        torch.autocast("cuda", dtype=amp_dtype)
+        cuda_inference_autocast(amp_dtype)
         if device.type == "cuda"
         else nullcontext()
     )
@@ -1067,14 +1074,30 @@ def open_temp_zarr_array(
     return ZarrWriter.create(path, shape=shape, chunks=chunks, dtype=np.float32, overwrite=True, auth=None)
 
 
-def load_grayscale_mask(path: Path, target_shape: tuple[int, int]) -> np.ndarray:
-    """Read a nonzero foreground TIFF with top-left crop/pad alignment."""
+def load_grayscale_mask(
+    path: Path, target_shape: tuple[int, int], *, pool: str | None = None
+) -> np.ndarray:
+    """Read the legacy mask, or explicitly pool a finer, registered TIFF."""
 
     image = np.squeeze(np.asarray(images.read(path)))
     if image.ndim == 3:
         image = image[..., 0]
     if image.ndim != 2:
         raise ValueError(f"Mask must be 2D, got {image.shape!r} from {path}")
+    if pool is not None:
+        if pool not in {"all", "any"}:
+            raise ValueError(f"Unknown mask pooling mode {pool!r}")
+        h, w = target_shape
+        scale, remainder = divmod(image.shape[0], h)
+        if scale < 1 or remainder or image.shape[1] != scale * w:
+            raise ValueError(
+                "--mask-pool requires a registered full-extent mask with the "
+                f"same integer scale on both axes, got {image.shape} for {target_shape}"
+            )
+        LOGGER.info("Pooling registered mask by %d with %s", scale, pool)
+        blocks = image.reshape(h, scale, w, scale)
+        reducer = np.all if pool == "all" else np.any
+        return reducer(blocks, axis=(1, 3))
     output = np.zeros(target_shape, dtype=bool)
     height = min(target_shape[0], image.shape[0])
     width = min(target_shape[1], image.shape[1])
@@ -1092,13 +1115,45 @@ def load_grayscale_mask(path: Path, target_shape: tuple[int, int]) -> np.ndarray
 def load_flat_inference_state(
     model: nn.Module, state: Mapping[str, Any]
 ):
-    """Load a flat inference state permissively after uniform DDP unwrapping."""
+    """Unwrap complete compile/DDP prefixes without hiding a total mismatch."""
+    parameter_keys = {k for k, _ in model.named_parameters(remove_duplicate=False)}
+    original_keys = set(model.state_dict())
+    # A model can legitimately name a submodule "module" or "_orig_mod".
+    # Prefer native names. Strip only uniform, recognized wrapper prefixes.
+    while state and not original_keys.intersection(state):
+        prefix = next(
+            (p for p in ("module.", "_orig_mod.") if all(str(k).startswith(p) for k in state)),
+            None,
+        )
+        if prefix is None:
+            break
+        stripped = OrderedDict(state)
+        if hasattr(state, "_metadata"):
+            stripped._metadata = state._metadata.copy()
+        torch.nn.modules.utils.consume_prefix_in_state_dict_if_present(stripped, prefix)
+        state = stripped
+    result = model.load_state_dict(state, strict=False)
+    if parameter_keys and not parameter_keys.difference(result.missing_keys):
+        raise ValueError(
+            "No model parameters were loaded for flat inference. "
+            "Check the architecture and checkpoint key prefixes."
+        )
+    return result
 
-    if state and all(str(key).startswith("module.") for key in state):
-        state = {
-            str(key)[len("module.") :]: value for key, value in state.items()
-        }
-    return model.load_state_dict(state, strict=False)
+
+class _MemberAutocast(nn.Module):
+    """Run a member in its saved CUDA precision, inside the ensemble."""
+
+    def __init__(self, member: nn.Module, dtype: torch.dtype | None) -> None:
+        super().__init__()
+        self.member = member
+        self.dtype = dtype
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        if not image.is_cuda:
+            return self.member(image)
+        with cuda_inference_autocast(self.dtype):
+            return self.member(image)
 
 
 class ProbabilityMeanEnsemble(nn.Module):
@@ -1148,13 +1203,19 @@ def configure_model(args: argparse.Namespace) -> ConfiguredModel:
 
     checkpoints = resolve_checkpoint_paths(args)
     members = [
-        configure_single_model(checkpoint, amp_dtype=args.amp_dtype)
+        configure_single_model(
+            checkpoint, amp_dtype=args.amp_dtype,
+            allow_raw=getattr(args, "allow_raw_input", False),
+        )
         for checkpoint in checkpoints
     ]
     if len(members) == 1:
         return members[0]
     reference = members[0]
-    contract = ("patch_size", "input_depth", "preprocessing", "amp_dtype")
+    per_member = getattr(args, "ensemble_member_amp", False)
+    contract = ("patch_size", "input_depth", "preprocessing")
+    if not per_member:
+        contract += ("amp_dtype",)
     for checkpoint, member in zip(checkpoints[1:], members[1:]):
         mismatched = [
             f"{field}={getattr(member, field)!r} (expected "
@@ -1174,12 +1235,18 @@ def configure_model(args: argparse.Namespace) -> ConfiguredModel:
     )
     return replace(
         reference,
-        model=ProbabilityMeanEnsemble([member.model for member in members]).eval(),
+        # No outer casting. Each member enters its own context before
+        # forwarding, then the ensemble averages FP32 probabilities.
+        amp_dtype=torch.float32 if per_member else reference.amp_dtype,
+        model=ProbabilityMeanEnsemble([
+            _MemberAutocast(m.model, m.amp_dtype) if per_member else m.model
+            for m in members
+        ]).eval(),
     )
 
 
 def configure_single_model(
-    checkpoint: Path, *, amp_dtype: str
+    checkpoint: Path, *, amp_dtype: str, allow_raw: bool = False
 ) -> ConfiguredModel:
     """Rebuild one strict flat model and preprocessing contract from checkpoint."""
 
@@ -1221,7 +1288,9 @@ def configure_single_model(
         model=model,
         patch_size=crop_y,
         input_depth=crop_z,
-        preprocessing=flat_preprocessing_from_config(config.data.normalization),
+        preprocessing=flat_preprocessing_from_config(
+            config.data.normalization, allow_raw=allow_raw
+        ),
         amp_dtype=resolve_amp_dtype(amp_dtype, payload, checkpoint),
     )
 
@@ -1311,7 +1380,9 @@ def infer_single_zarr(
     mask = (
         None
         if args.mask_path is None
-        else load_grayscale_mask(args.mask_path, (height, width))
+        else load_grayscale_mask(
+            args.mask_path, (height, width), pool=getattr(args, "mask_pool", None)
+        )
     )
     if mask is None:
         LOGGER.info("No mask supplied; using the entire Zarr")
@@ -1644,17 +1715,28 @@ def parse_args(argv: Sequence[str] | None = None):
         help=(
             "Additional checkpoint whose probabilities are averaged with the "
             "primary checkpoint before blending. Repeatable; every member must "
-            "share patch size, input depth, preprocessing, and AMP dtype."
+            "share patch size, input depth, preprocessing and, by default, AMP dtype."
         ),
     )
     parser.add_argument("--output-prefix", default="")
     parser.add_argument("--mask-path", type=Path)
+    parser.add_argument(
+        "--mask-pool", choices=("all", "any"),
+        help="For a finer TIFF covering exactly the same extent and origin, "
+        "require all / any subpixels active. Both scale factors must be the "
+        "same integer. Single input only. Omit for legacy top-left crop/pad.",
+    )
     parser.add_argument(
         "--roi", nargs=4, type=int,
         metavar=("ROW_START", "ROW_STOP", "COL_START", "COL_STOP"),
         help="Half-open output rectangle at --resolution; retain original parent patches and CT context.",
     )
     parser.add_argument("--resolution", default="0")
+    parser.add_argument(
+        "--allow-raw-input", action="store_true",
+        help="Permit checkpoints trained with image_normalization=none. "
+        "Pass raw CT values as float32 only for these checkpoints.",
+    )
     parser.add_argument(
         "--num-workers", "--workers", dest="num_workers", type=int, default=4
     )
@@ -1704,9 +1786,16 @@ def parse_args(argv: Sequence[str] | None = None):
         "--direction", choices=("forward", "reverse", "both"), default="forward"
     )
     parser.add_argument(
+        "--ensemble-member-amp", action="store_true",
+        help="Permit different checkpoint AMP settings in one ensemble. "
+        "Each CUDA model uses its own autocast context before FP32 averaging.",
+    )
+    parser.add_argument(
         "--amp-dtype",
-        choices=("auto", "default", "fp16", "bf16"),
+        choices=("auto", "default", "fp16", "bf16", "fp32"),
         default="auto",
+        help="On CUDA fp32 disables autocast, default uses the device AMP "
+        "default and auto follows the checkpoint, including disabled AMP.",
     )
     parser.add_argument("--tta-mirror", action="store_true")
     parser.add_argument("--tta-batch-size", type=int)
@@ -1729,8 +1818,15 @@ def parse_args(argv: Sequence[str] | None = None):
         parser.error("--loader-threads must be nonnegative")
     if args.chunk_cache_size < 0:
         parser.error("--chunk-cache-size must be nonnegative")
+    if args.mask_pool is not None:
+        if args.mask_path is None:
+            parser.error("--mask-pool requires --mask-path")
+        if args.folder is not None:
+            parser.error("--mask-pool requires a single input with a registered mask")
     if args.batch_size <= 0:
         parser.error("--batch-size must be positive")
+    if args.ensemble_member_amp and (not args.ensemble_checkpoint or args.amp_dtype != "auto"):
+        parser.error("--ensemble-member-amp requires --ensemble-checkpoint and --amp-dtype auto")
     if args.tta_batch_size is not None and args.tta_batch_size <= 0:
         parser.error("--tta-batch-size must be positive")
     try:
