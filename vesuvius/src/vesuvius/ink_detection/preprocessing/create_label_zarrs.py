@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
 import logging
 from multiprocessing.process import BaseProcess
 import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Iterable, Literal, Sequence
 
 import numpy as np
@@ -211,6 +213,43 @@ def _create_ome_zarr_datasets(
     return datasets
 
 
+@contextmanager
+def _stage_pyramid(output_path: Path, *, overwrite: bool):
+    """Build privately, retaining the old tree until every level is written.
+
+    One publisher per destination. Directory replacement takes two renames
+    when overwriting, so readers should not run during that short interval.
+    """
+    if output_path.is_symlink() or (output_path.exists() and not overwrite):
+        raise FileExistsError(f"Refusing to replace {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(
+        prefix=".label-stage-", suffix=".zarr", dir=output_path.parent
+    ))
+    # Keep the original basename for OME metadata.
+    stage = workspace / output_path.name
+    backup = workspace / ("previous-" + output_path.name)
+    published = False
+    try:
+        yield stage
+        if output_path.is_symlink() or (output_path.exists() and not overwrite):
+            raise FileExistsError(f"Refusing to replace {output_path}")
+        try:
+            if output_path.exists():
+                output_path.rename(backup)
+            stage.rename(output_path)
+            published = True
+        except BaseException:
+            if backup.exists() and not output_path.exists():
+                backup.rename(output_path)
+            raise
+    finally:
+        if published or not backup.exists():
+            shutil.rmtree(workspace)
+        else:
+            LOGGER.error("Previous pyramid retained at %s", backup)
+
+
 def write_label_pyramid(
     image_2d: np.ndarray,
     output_path: Path,
@@ -223,17 +262,18 @@ def write_label_pyramid(
     """Embed a label at Z=32 and write it with XY pyramid levels, without Z pooling."""
     if levels < 1:
         raise ValueError("levels must be at least 1")
-    level_zero = _embed_label_volume(image_2d)
-    datasets = _create_ome_zarr_datasets(
-        output_path,
-        image_shape=tuple(int(value) for value in level_zero.shape[1:]),
-        dtype=level_zero.dtype,
-        levels=levels,
-        reduction=downsample_mode,
-        overwrite=overwrite,
-    )
-    datasets[0][...] = level_zero
-    _write_levels_above_zero(output_path, levels, downsample_mode, chunk_workers)
+    with _stage_pyramid(output_path, overwrite=overwrite) as staged:
+        level_zero = _embed_label_volume(image_2d)
+        datasets = _create_ome_zarr_datasets(
+            staged,
+            image_shape=tuple(int(value) for value in level_zero.shape[1:]),
+            dtype=level_zero.dtype,
+            levels=levels,
+            reduction=downsample_mode,
+            overwrite=False,
+        )
+        datasets[0][...] = level_zero
+        _write_levels_above_zero(staged, levels, downsample_mode, chunk_workers)
 
 
 def _write_levels_above_zero(
@@ -296,17 +336,18 @@ def convert_image(
     )
     streamable_metadata = _get_streamable_tiff_metadata(input_path)
     if streamable_metadata is not None:
-        image_shape, dtype = streamable_metadata
-        datasets = _create_ome_zarr_datasets(
-            output_path,
-            image_shape=image_shape,
-            dtype=dtype,
-            levels=levels,
-            reduction=downsample_mode,
-            overwrite=overwrite,
-        )
-        _write_streamed_tiff_level_zero(input_path, datasets[0])
-        _write_levels_above_zero(output_path, levels, downsample_mode, chunk_workers)
+        with _stage_pyramid(output_path, overwrite=overwrite) as staged:
+            image_shape, dtype = streamable_metadata
+            datasets = _create_ome_zarr_datasets(
+                staged,
+                image_shape=image_shape,
+                dtype=dtype,
+                levels=levels,
+                reduction=downsample_mode,
+                overwrite=False,
+            )
+            _write_streamed_tiff_level_zero(input_path, datasets[0])
+            _write_levels_above_zero(staged, levels, downsample_mode, chunk_workers)
     else:
         write_label_pyramid(
             load_image(input_path),
