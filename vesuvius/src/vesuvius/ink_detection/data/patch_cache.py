@@ -92,16 +92,17 @@ def patch_finding_cache_token(config: InkDataConfig) -> str:
             f"-ts-{tile_size}_st-{stride}_fe-{int(finding.filter_empty_tile)}"
         )
     scan_scale = "" if finding.scan_scale is None else finding.scan_scale
+    # Square same-resolution grids keep the original origin sequence.
+    variant = "-xy" if config.patch_size[1] != config.patch_size[2] or scan_scale != "" else ""
     if config.discovery_mode == "unlabeled":
-        # The reference spelled its unused option default here; keep token compatibility.
         return (
-            f"unlabeled-default-{_CACHE_VERSION}"
+            f"unlabeled-default-{_CACHE_VERSION}{variant}"
             f"-po-{finding.overlap}"
             "-mdc-0.15"
             f"-pfs-{scan_scale}"
         )
     return (
-        f"labeled-default-{_LABELED_DEFAULT_CACHE_VERSION}"
+        f"labeled-default-{_LABELED_DEFAULT_CACHE_VERSION}{variant}"
         f"-po-{finding.overlap}"
         f"-mlc-{finding.min_labeled_coverage}"
         f"-pfs-{scan_scale}"

@@ -45,6 +45,16 @@ def combined_patch_discovery_support(
     return support
 
 
+def _scan_steps(segment: Segment, scale_y: float, scale_x: float) -> tuple[int, int]:
+    """Convert each axis to scan pixels using the original rounding convention."""
+    overlap = segment.data_config.patch_finding.overlap
+    height, width = segment.patch_size[1:]
+    return (
+        max(1, int(round(int(height * overlap) / scale_y))),
+        max(1, int(round(int(width * overlap) / scale_x))),
+    )
+
+
 def _scan_geometry(segment: Segment, open_volume: Callable):
     finding = segment.data_config.patch_finding
     if finding.scan_scale is not None and finding.scan_scale != segment.scale:
@@ -93,19 +103,11 @@ def find_segment_patches(
     ys, xs = np.nonzero(support)
     if len(ys) == 0:
         raise ValueError(f"{segment.supervision_mask} contains no nonzero voxels at scan scale")
-    stride = max(
-        1,
-        int(
-            round(
-                int(patch_size[1] * segment.data_config.patch_finding.overlap)
-                / scale_y
-            )
-        ),
-    )
+    step_y, step_x = _scan_steps(segment, scale_y, scale_x)
     # Mark occupied stride cells; np.argwhere keeps np.unique's row-major order.
-    occupied = np.zeros((support.shape[0] // stride + 1, support.shape[1] // stride + 1), bool)
-    occupied[ys // stride, xs // stride] = True
-    corners = np.argwhere(occupied) * stride
+    occupied = np.zeros((support.shape[0] // step_y + 1, support.shape[1] // step_x + 1), bool)
+    occupied[ys // step_y, xs // step_x] = True
+    corners = np.argwhere(occupied) * (step_y, step_x)
     scan_h = max(1, int(round(patch_size[1] / scale_y)))
     scan_w = max(1, int(round(patch_size[2] / scale_x)))
     training: list[Patch] = []
@@ -169,21 +171,17 @@ def find_segment_unlabeled_patches(
         if segment.validation_mask is None
         else open_volume(segment.validation_mask, scan_scale)
     )
+    # Nearest-neighbor mask pyramids can erase narrow annotations. A candidate
+    # found at a different scale still has to be unlabeled at the sample scale.
+    # Open only the mask stores that exist, and only on the first candidate.
+    fine_masks = None
     surface_slice = np.asarray(scan_volume[scan_surface])
     ys, xs = np.nonzero(surface_slice)
     if len(ys) == 0:
         raise ValueError(f"{segment.image_volume} contains no nonzero projected data")
-    stride = max(
-        1,
-        int(
-            round(
-                int(patch_size[1] * segment.data_config.patch_finding.overlap)
-                / scale_y
-            )
-        ),
-    )
+    step_y, step_x = _scan_steps(segment, scale_y, scale_x)
     corners = np.unique(
-        np.stack([ys // stride * stride, xs // stride * stride], axis=1), axis=0
+        np.stack([ys // step_y * step_y, xs // step_x * step_x], axis=1), axis=0
     )
     scan_h = max(1, int(round(patch_size[1] / scale_y)))
     scan_w = max(1, int(round(patch_size[2] / scale_x)))
@@ -216,6 +214,18 @@ def find_segment_unlabeled_patches(
             continue
         y0 = int(round(y_scan * scale_y))
         x0 = int(round(x_scan * scale_x))
+        if scan_scale != segment.scale:
+            if fine_masks is None:
+                fine_masks = [
+                    open_volume(path, segment.scale)
+                    for path in (segment.supervision_mask, segment.validation_mask)
+                    if path is not None
+                ]
+            if any(
+                np.any(mask[mask.shape[0] // 2, y0 : y0 + patch_size[1], x0 : x0 + patch_size[2]])
+                for mask in fine_masks
+            ):
+                continue
         training.append(
             Patch(
                 segment=segment,
