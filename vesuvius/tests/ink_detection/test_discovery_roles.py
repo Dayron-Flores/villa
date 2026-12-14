@@ -8,8 +8,12 @@ import pytest
 
 from vesuvius.ink_detection.config import InkDataConfig
 from vesuvius.ink_detection.data import patch_finding_default as default
-from vesuvius.ink_detection.data.patch_cache import patch_finding_cache_token
-from vesuvius.ink_detection.types import Segment
+from vesuvius.ink_detection.data.patch_cache import (
+    load_patch_cache,
+    patch_finding_cache_token,
+    save_patch_cache,
+)
+from vesuvius.ink_detection.types import Patch, Segment
 
 
 def make_segment(root, shape=(4, 4), coverage=0., subtiling=False, overlap=1.):
@@ -97,3 +101,22 @@ def test_coarse_without_masks_keeps_both_windows(tmp_path):
     stores = [arrays(4,8), arrays(2,4)]
     train, _ = default.find_segment_unlabeled_patches(seg, lambda path, level: stores[level][str(path)])
     assert [p.bbox[2] for p in train] == [0,4]
+
+
+@pytest.mark.parametrize("mode", ["labeled", "unlabeled"])
+@pytest.mark.parametrize(
+    "original,requested",
+    [((3, 6, 2), (3, 2, 6)), ((3, 4, 4), (3, 8, 8)), ((3, 4, 4), (5, 4, 4))],
+)
+def test_explicit_patch_cache_rejects_changed_shape(tmp_path, mode, original, requested):
+    path = tmp_path / "shared.json"
+    segment = make_segment(tmp_path, shape=original[1:])
+    cfg = replace(segment.data_config, patch_cache_filename=path, discovery_mode=mode)
+    segment = replace(segment, data_config=cfg)
+    patch = Patch(segment, (0, 0, 0, *original), is_unlabeled=mode == "unlabeled")
+    save_patch_cache(path, [patch])
+    loaded = load_patch_cache(path, config=cfg, segments=[segment])
+    assert loaded is not None and [p.bbox for p in loaded] == [patch.bbox]
+    changed = replace(cfg, patch_size=requested)
+    new_segment = replace(segment, data_config=changed)
+    assert load_patch_cache(path, config=changed, segments=[new_segment]) is None

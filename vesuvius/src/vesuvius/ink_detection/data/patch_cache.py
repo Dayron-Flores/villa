@@ -94,6 +94,9 @@ def patch_finding_cache_token(config: InkDataConfig) -> str:
     scan_scale = "" if finding.scan_scale is None else finding.scan_scale
     # Square same-resolution grids keep the original origin sequence.
     variant = "-xy" if config.patch_size[1] != config.patch_size[2] or scan_scale != "" else ""
+    # Explicit filenames omit the ZYX dimensions carried by automatic paths.
+    if config.patch_cache_filename is not None:
+        variant += "-ps-" + "x".join(str(size) for size in config.patch_size)
     if config.discovery_mode == "unlabeled":
         return (
             f"unlabeled-default-{_CACHE_VERSION}{variant}"
